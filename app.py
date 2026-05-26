@@ -4,7 +4,8 @@ from flask_login import current_user, login_user, logout_user, LoginManager
 from werkzeug.utils import secure_filename
 import tempfile
 import os
-import whisper
+
+from audio_pipeline import clean_and_transcribe, WhisperClient
 
 # Import db and login_manager from extensions module
 from extensions import db, login_manager
@@ -155,10 +156,15 @@ TO_LANGUAGE_CODE = {
     language: code for code, language in LANGUAGES.items()
 }
 
-app = Flask(__name__, static_folder='static')
+_whisper_client = None
 
-# Load the Whisper model
-model = whisper.load_model("medium")
+
+def get_whisper_client():
+    """Lazy-init the OpenAI Whisper client so import doesn't require the key."""
+    global _whisper_client
+    if _whisper_client is None:
+        _whisper_client = WhisperClient()
+    return _whisper_client
 
 
 @app.route('/')
@@ -171,41 +177,46 @@ def allowed_file(filename):
 
 @app.route('/transcribe', methods=['POST'])
 def transcribe():
-    
-    
-    try:
-        if 'file' not in request.files:
-            return jsonify({'error': 'No file provided'}), 400
-        
-        file = request.files['file']
-        if file and allowed_file(file.filename):
-            secure_file_name = secure_filename(file.filename)
-            temp_dir = tempfile.gettempdir()
-            file_path = os.path.join(temp_dir, secure_file_name)
-            file.save(file_path)
+    if 'file' not in request.files:
+        return jsonify({'error': 'No file provided'}), 400
 
-            # Retrieve the selected language code using the full language name
-            language_name = request.form.get('language', 'English').lower()
-            language_code = TO_LANGUAGE_CODE.get(language_name, 'en')
-            
-            print(f"Selected language name: {language_name}")
-            print(f"Selected language code: {language_code}")
-            
-            # Perform transcription
-            result = model.transcribe(file_path)
-            
-            os.remove(file_path)  # Clean up the stored file
-            if current_user.is_authenticated:
-                new_transcription = Transcription(content=result['text'], user_id=current_user.id)
-                db.session.add(new_transcription)
-                db.session.commit()
-                
-        else:
-            return jsonify({'error': 'Invalid file type'}), 400
-    except Exception as e:
-        # If any error occurs, print it to the console and return an error response
-        print(f"An error occurred: {str(e)}")
-        return jsonify({'error': str(e)}), 500
+    file = request.files['file']
+    if not (file and file.filename and allowed_file(file.filename)):
+        return jsonify({'error': 'Invalid file type'}), 400
+
+    secure_file_name = secure_filename(file.filename)
+    temp_dir = tempfile.gettempdir()
+    file_path = os.path.join(temp_dir, secure_file_name)
+    file.save(file_path)
+
+    language_name = request.form.get('language', 'English').lower()
+    language_code = TO_LANGUAGE_CODE.get(language_name, 'en')
+
+    try:
+        result = clean_and_transcribe(
+            file_path,
+            client=get_whisper_client(),
+            language=language_code,
+        )
+    except Exception as exc:
+        app.logger.exception("Transcription failed")
+        return jsonify({'error': str(exc)}), 500
+    finally:
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
+
+    if current_user.is_authenticated:
+        new_transcription = Transcription(content=result.text, user_id=current_user.id)
+        db.session.add(new_transcription)
+        db.session.commit()
+
+    return jsonify({
+        'transcript': result.text,
+        'winning_config': result.winning_config,
+        'language': result.language,
+    })
 
 login_manager = LoginManager(app)
 login_manager.login_view = 'login'
