@@ -150,16 +150,131 @@ PODCAST_RESCUE = PreprocessConfig(
 )
 
 
+# --- Recipes tuned for "running water + bumps/scratches, all vocal freqs" ---
+#
+# Stationary broadband noise (running water, HVAC, room tone) is the ideal
+# target for FFT denoising with noise tracking (`afftdn ... tn=1`) — it
+# adapts the noise estimate over time. anlmdn is a complementary option
+# that handles correlated low-level hiss well. Transients (bumps, scratch,
+# mic-handling clicks) are what adeclick/adeclip are for; afftdn alone
+# tends to smear or pre-echo around them.
+#
+# "All vocal frequencies" means we avoid lopping off above 8 kHz: fricatives
+# (/s/, /f/, /θ/) carry energy out to ~10 kHz and beyond, and aggressive
+# lowpass costs Whisper consonant disambiguation.
+
+VOICE_FULL_BAND = PreprocessConfig(
+    name="voice_full_band",
+    filters=("highpass=f=70", "lowpass=f=12000"),
+    description="Wider vocal band: 70 Hz – 12 kHz. Preserves sibilance/fricatives.",
+)
+
+AFFTDN_TRACK_LIGHT = PreprocessConfig(
+    name="afftdn_track_light",
+    filters=("afftdn=nr=12:nf=-25:tn=1",),
+    description="FFT denoise with adaptive noise tracking (light). For running water / room tone.",
+)
+
+AFFTDN_TRACK_HEAVY = PreprocessConfig(
+    name="afftdn_track_heavy",
+    filters=("afftdn=nr=25:nf=-30:tn=1",),
+    description="FFT denoise with adaptive noise tracking (heavy). Strong broadband stationary noise.",
+)
+
+ANLMDN = PreprocessConfig(
+    name="anlmdn",
+    filters=("anlmdn=s=7:p=0.002:r=0.006",),
+    description="Non-local means denoise; complementary to afftdn for correlated hiss.",
+)
+
+DECLICK = PreprocessConfig(
+    name="declick",
+    filters=("adeclick=w=55:o=2:a=2:t=2:n=1",),
+    description="Repairs short transient clicks/scratches.",
+)
+
+DECLIP = PreprocessConfig(
+    name="declip",
+    filters=("adeclip",),
+    description="Repairs hard clipped transients (loud bumps that flat-topped the waveform).",
+)
+
+WATER_AND_BUMPS = PreprocessConfig(
+    name="water_and_bumps",
+    filters=(
+        "highpass=f=80",
+        "adeclick=w=55:o=2:a=2:t=2:n=1",
+        "afftdn=nr=18:nf=-25:tn=1",
+        "dynaudnorm=f=150:g=15",
+    ),
+    description=(
+        "Targeted: highpass + declick (bumps/scratches) + adaptive FFT denoise "
+        "(running water) + dynaudnorm. Standard vocal band."
+    ),
+)
+
+WATER_AND_BUMPS_FULL_BAND = PreprocessConfig(
+    name="water_and_bumps_full_band",
+    filters=(
+        "highpass=f=70",
+        "adeclick=w=55:o=2:a=2:t=2:n=1",
+        "afftdn=nr=18:nf=-25:tn=1",
+        "lowpass=f=12000",
+        "dynaudnorm=f=150:g=15",
+    ),
+    description=(
+        "Targeted with wider vocal band (70 Hz – 12 kHz). Best when sibilance "
+        "matters for word boundaries."
+    ),
+)
+
+WATER_AND_BUMPS_HEAVY = PreprocessConfig(
+    name="water_and_bumps_heavy",
+    filters=(
+        "highpass=f=80",
+        "adeclick=w=55:o=2:a=2:t=2:n=1",
+        "afftdn=nr=28:nf=-30:tn=1",
+        "anlmdn=s=5:p=0.002:r=0.006",
+        "dynaudnorm=f=150:g=15",
+    ),
+    description="Same as water_and_bumps but stacks anlmdn for heavy stationary noise.",
+)
+
+TWO_PASS_DENOISE = PreprocessConfig(
+    name="two_pass_denoise",
+    filters=(
+        "highpass=f=80",
+        "afftdn=nr=15:nf=-25:tn=1",
+        "afftdn=nr=10:nf=-25:tn=1",
+        "dynaudnorm=f=150:g=15",
+    ),
+    description=(
+        "Two gentle afftdn passes instead of one aggressive pass — often "
+        "preserves consonants better than nr=25 single pass."
+    ),
+)
+
+
 DEFAULT_CANDIDATES: List[PreprocessConfig] = [
     BASELINE,
     HIGHPASS,
     HIGHPASS_LOWPASS,
+    VOICE_FULL_BAND,
     LOUDNORM,
     DYNAUDNORM,
     DENOISE_LIGHT,
     DENOISE_HEAVY,
+    AFFTDN_TRACK_LIGHT,
+    AFFTDN_TRACK_HEAVY,
+    ANLMDN,
+    DECLICK,
+    DECLIP,
     VOICE_CLEAN,
     PODCAST_RESCUE,
+    WATER_AND_BUMPS,
+    WATER_AND_BUMPS_FULL_BAND,
+    WATER_AND_BUMPS_HEAVY,
+    TWO_PASS_DENOISE,
 ]
 
 

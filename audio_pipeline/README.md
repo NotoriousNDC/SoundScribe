@@ -6,9 +6,8 @@ scores highest against Whisper's own internal quality signals.
 
 ## What it actually does
 
-For each preprocessing candidate (currently 9 curated ffmpeg recipes —
-baseline, highpass, bandpass, loudnorm, dynaudnorm, light/heavy denoise,
-podcast rescue):
+For each preprocessing candidate (a curated set of ffmpeg recipes — see
+[Candidates](#candidates) below):
 
 1. Run `ffmpeg` to produce a cleaned 16 kHz mono WAV.
 2. Send it to `openai.audio.transcriptions.create(model="whisper-1",
@@ -51,6 +50,44 @@ for outcome in result.per_candidate:
 
 The `transcribe_fn` parameter lets tests inject a stub instead of going to
 the API — see `tests/test_optimizer.py`.
+
+## Candidates
+
+The default set covers two axes: (a) noise type and (b) signal bandwidth.
+
+**General-purpose**
+- `baseline` — resample only.
+- `highpass` — removes sub-80 Hz rumble.
+- `bandpass_voice` — 80 Hz – 8 kHz (standard speech band).
+- `voice_full_band` — 70 Hz – 12 kHz (preserves sibilance / fricatives).
+- `loudnorm`, `dynaudnorm` — normalization, no denoise.
+- `voice_clean` — bandpass + light denoise + loudnorm. Good default.
+
+**Stationary broadband noise** (running water, HVAC, room tone)
+- `denoise_light`, `denoise_heavy` — single-pass `afftdn` without tracking.
+- `afftdn_track_light`, `afftdn_track_heavy` — `afftdn` with adaptive noise
+  tracking (`tn=1`). Better than the non-tracking versions when the noise
+  level drifts over time, which water usually does.
+- `anlmdn` — non-local-means denoise. Complementary to `afftdn` for
+  correlated low-level hiss.
+- `two_pass_denoise` — two gentle `afftdn` passes; often preserves
+  consonants better than one aggressive pass.
+
+**Transients** (bumps, scratches, mic-handling clicks)
+- `declick` — `adeclick` for short transient clicks.
+- `declip` — `adeclip` for hard-clipped loud bumps.
+
+**Targeted combinations** (running water + bumps, all vocal frequencies)
+- `water_and_bumps` — `highpass=80 → adeclick → afftdn(tn=1) → dynaudnorm`.
+- `water_and_bumps_full_band` — same with 70 Hz – 12 kHz band.
+- `water_and_bumps_heavy` — adds `anlmdn` on top for stubborn broadband
+  noise.
+- `podcast_rescue` — heavy denoise + dynaudnorm for very rough field audio.
+
+When run with `--verbose`, the CLI logs a ranked table of every candidate
+with its `mean_logprob`, `mean_no_speech_prob`, `max_compression_ratio`,
+and bad-segment count, so you can see *which* signal a chain is improving
+or breaking.
 
 ## Scoring
 

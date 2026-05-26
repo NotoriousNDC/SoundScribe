@@ -105,6 +105,23 @@ def main(argv=None) -> int:
     else:
         print(f"# winning config: {result.winning_config}", file=sys.stderr)
         print(f"# composite score: {result.score.composite:.3f}", file=sys.stderr)
+        print(
+            f"# mean_logprob={result.score.mean_logprob:.3f} "
+            f"mean_no_speech={result.score.mean_no_speech:.3f} "
+            f"max_compression={result.score.max_compression:.2f} "
+            f"bad_segments={result.score.bad_segment_count}/{result.score.total_segments}",
+            file=sys.stderr,
+        )
+        print("# ranked candidates:", file=sys.stderr)
+        for i, c in enumerate(result.per_candidate, start=1):
+            print(
+                f"#  {i:>2}. {c.config_name:<28} "
+                f"score={c.score.composite:+.3f} "
+                f"logprob={c.score.mean_logprob:+.3f} "
+                f"no_speech={c.score.mean_no_speech:.3f} "
+                f"bad={c.score.bad_segment_count}/{c.score.total_segments}",
+                file=sys.stderr,
+            )
         sys.stdout.write(result.text + "\n")
     return 0
 

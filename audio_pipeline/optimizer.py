@@ -88,17 +88,57 @@ def _search_configs(
         try:
             with cleaned_audio(config, input_path) as cleaned_path:
                 result = transcribe_fn(config.name, cleaned_path, language)
-        except Exception as exc:  # pragma: no cover - defensive
+        except Exception as exc:
+            # A single ffmpeg-filter failure (e.g. arnndn model missing) must
+            # not abort the whole search; just log and move on.
             log.warning("config %s failed: %s", config.name, exc)
             continue
         score = score_transcript(result)
         outcomes.append(CandidateOutcome(config.name, score, result))
-        log.info("config=%s score=%.3f bad=%d/%d",
-                 config.name, score.composite, score.bad_segment_count, score.total_segments)
+        log.info(
+            "config=%s score=%.3f logprob=%.3f no_speech=%.3f "
+            "max_compression=%.2f bad=%d/%d",
+            config.name,
+            score.composite,
+            score.mean_logprob,
+            score.mean_no_speech,
+            score.max_compression,
+            score.bad_segment_count,
+            score.total_segments,
+        )
     if not outcomes:
         raise RuntimeError("All preprocessing candidates failed.")
     outcomes.sort(key=lambda o: o.score.composite, reverse=True)
+    _log_ranking(outcomes)
     return outcomes
+
+
+def _log_ranking(outcomes: List[CandidateOutcome]) -> None:
+    """Emit a sorted table so the operator can see at a glance which chains
+    survived this file's noise profile.
+    """
+    if not log.isEnabledFor(logging.INFO):
+        return
+    header = (
+        f"{'rank':>4}  {'config':<28}  {'score':>7}  {'logprob':>8}  "
+        f"{'no_speech':>9}  {'max_cr':>7}  {'bad':>9}"
+    )
+    log.info("candidate ranking:")
+    log.info(header)
+    log.info("-" * len(header))
+    for i, oc in enumerate(outcomes, start=1):
+        s = oc.score
+        bad = f"{s.bad_segment_count}/{s.total_segments}"
+        log.info(
+            "%4d  %-28s  %7.3f  %8.3f  %9.3f  %7.2f  %9s",
+            i,
+            oc.config_name[:28],
+            s.composite,
+            s.mean_logprob,
+            s.mean_no_speech,
+            s.max_compression,
+            bad,
+        )
 
 
 def _config_by_name(name: str, candidates: Sequence[PreprocessConfig]) -> PreprocessConfig:
