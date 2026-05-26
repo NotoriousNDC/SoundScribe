@@ -284,3 +284,69 @@ def candidates_by_name(names: Iterable[str]) -> List[PreprocessConfig]:
     if missing:
         raise KeyError(f"Unknown preprocessing config(s): {missing}")
     return [table[n] for n in names]
+
+
+# --- Recursive refinement primitives --------------------------------------
+#
+# After the base candidate search picks a winner, the optimizer can stack
+# one of these refinement filters on top of the winning chain and re-score.
+# The `token` is the ffmpeg filter name we look for in the chain to avoid
+# applying the same filter twice (e.g. don't stack `adeclick` if the chain
+# already contains `adeclick=...`).
+#
+# Order matters only for log readability — every filter is tried at each
+# recursion depth and the best stacked result is chosen.
+
+@dataclasses.dataclass(frozen=True)
+class RefinementFilter:
+    name: str
+    token: str  # substring used to detect "already in chain"
+    filter_string: str
+    rationale: str
+
+
+REFINEMENT_FILTERS: List[RefinementFilter] = [
+    RefinementFilter(
+        "declick", "adeclick",
+        "adeclick=w=55:o=2:a=2:t=2:n=1",
+        "Repair short transient clicks/scratches.",
+    ),
+    RefinementFilter(
+        "declip", "adeclip",
+        "adeclip",
+        "Repair hard-clipped loud bumps.",
+    ),
+    RefinementFilter(
+        "anlmdn", "anlmdn",
+        "anlmdn=s=7:p=0.002:r=0.006",
+        "Non-local-means denoise for correlated hiss.",
+    ),
+    RefinementFilter(
+        "afftdn_track", "afftdn",
+        "afftdn=nr=12:nf=-25:tn=1",
+        "Adaptive FFT denoise for stationary broadband noise (e.g. running water).",
+    ),
+    RefinementFilter(
+        "dynaudnorm", "dynaudnorm",
+        "dynaudnorm=f=150:g=15",
+        "Per-frame dynamic normalization; rescues quiet stretches.",
+    ),
+    RefinementFilter(
+        "loudnorm", "loudnorm",
+        "loudnorm=I=-16:TP=-1.5:LRA=11",
+        "EBU R128 loudness normalization.",
+    ),
+]
+
+
+def filter_already_present(config: PreprocessConfig, token: str) -> bool:
+    return any(token in f for f in config.filters)
+
+
+def stack_filter(base: PreprocessConfig, refinement: RefinementFilter) -> PreprocessConfig:
+    """Return a new PreprocessConfig that appends `refinement` to `base`."""
+    return PreprocessConfig(
+        name=f"{base.name}+{refinement.name}",
+        filters=tuple(base.filters) + (refinement.filter_string,),
+        description=f"{base.description} | + {refinement.rationale}",
+    )

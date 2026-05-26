@@ -208,6 +208,157 @@ def test_long_file_rescue_falls_back_to_runner_up(monkeypatch, fake_audio):
     assert "clean1-bad" not in result.text
 
 
+# --- Recursive refinement -------------------------------------------------
+
+
+def _scored(config_name, avg_logprob, no_speech_prob=0.05, compression_ratio=1.4, text=None):
+    text = text or config_name
+    return make_result(text=text, segments=[make_segment(
+        text=text, avg_logprob=avg_logprob,
+        no_speech_prob=no_speech_prob,
+        compression_ratio=compression_ratio,
+    )])
+
+
+def test_recursive_off_by_default_no_extra_calls(fake_audio):
+    """Without --recursive, behavior is identical to the base search."""
+    candidates = [PreprocessConfig(name="voice_clean", filters=("highpass=f=80",), description="")]
+    calls = []
+
+    def transcribe(config_name, path, language):
+        calls.append(config_name)
+        return _scored(config_name, -0.2)
+
+    result = clean_and_transcribe(
+        fake_audio, candidates=candidates, transcribe_fn=transcribe,
+    )
+    assert calls == ["voice_clean"]
+    assert result.refinement_history == []
+    assert result.winning_config == "voice_clean"
+
+
+def test_recursive_stacks_filter_when_it_improves(fake_audio):
+    """Enable recursive: a refinement that boosts the score should be picked."""
+    # Use a real-shape chain so `filter_already_present` has something to skip.
+    candidates = [PreprocessConfig(
+        name="voice_clean",
+        filters=("highpass=f=80", "afftdn=nr=10"),
+        description="",
+    )]
+
+    def transcribe(config_name, path, language):
+        # voice_clean baseline is decent; stacking declick is much better.
+        if config_name == "voice_clean":
+            return _scored(config_name, -0.30)
+        if config_name == "voice_clean+declick":
+            return _scored(config_name, -0.10)  # +0.20 — well above min_improvement
+        # All other stacked attempts plateau.
+        return _scored(config_name, -0.28)
+
+    result = clean_and_transcribe(
+        fake_audio, candidates=candidates, transcribe_fn=transcribe,
+        recursive=True, max_recursion_depth=2, min_improvement=0.05,
+    )
+    assert result.winning_config == "voice_clean+declick"
+    assert any(s.accepted and s.config_name == "voice_clean+declick"
+               for s in result.refinement_history)
+
+
+def test_recursive_stops_when_improvement_plateaus(fake_audio):
+    """If no refinement clears min_improvement, the base winner is kept."""
+    candidates = [PreprocessConfig(name="voice_clean", filters=("highpass=f=80",), description="")]
+
+    def transcribe(config_name, path, language):
+        # Stacked attempts return only marginal improvements (< min_improvement).
+        if config_name == "voice_clean":
+            return _scored(config_name, -0.20)
+        return _scored(config_name, -0.195)  # +0.005 each, below threshold
+
+    result = clean_and_transcribe(
+        fake_audio, candidates=candidates, transcribe_fn=transcribe,
+        recursive=True, max_recursion_depth=3, min_improvement=0.05,
+    )
+    assert result.winning_config == "voice_clean"
+    # Every refinement attempt should be in history but none accepted.
+    assert result.refinement_history, "refinement attempts should be recorded"
+    assert all(not s.accepted for s in result.refinement_history)
+
+
+def test_recursive_skips_filters_already_in_chain(fake_audio):
+    """A chain that already has `adeclick` must not stack another `adeclick`."""
+    candidates = [PreprocessConfig(
+        name="already_declicked",
+        filters=("highpass=f=80", "adeclick=w=55:o=2:a=2:t=2:n=1"),
+        description="",
+    )]
+    seen_configs = []
+
+    def transcribe(config_name, path, language):
+        seen_configs.append(config_name)
+        return _scored(config_name, -0.3)  # all flat; nothing accepted
+
+    clean_and_transcribe(
+        fake_audio, candidates=candidates, transcribe_fn=transcribe,
+        recursive=True, max_recursion_depth=1, min_improvement=0.05,
+    )
+    # No attempt named "already_declicked+declick" should appear.
+    assert "already_declicked+declick" not in seen_configs
+    # But other refinements should still be tried.
+    assert "already_declicked+anlmdn" in seen_configs
+
+
+def test_recursive_iterates_multiple_depths(fake_audio):
+    """Each accepted refinement is followed by another round of attempts."""
+    candidates = [PreprocessConfig(name="voice_clean", filters=("highpass=f=80",), description="")]
+    score_table = {
+        "voice_clean":                            -0.30,
+        "voice_clean+declick":                    -0.15,  # accept depth 1
+        "voice_clean+declick+anlmdn":             -0.05,  # accept depth 2
+        "voice_clean+declick+anlmdn+dynaudnorm":  -0.02,  # marginal at depth 3
+    }
+
+    def transcribe(config_name, path, language):
+        return _scored(config_name, score_table.get(config_name, -0.25))
+
+    result = clean_and_transcribe(
+        fake_audio, candidates=candidates, transcribe_fn=transcribe,
+        recursive=True, max_recursion_depth=3, min_improvement=0.05,
+    )
+    # Depth-1 winner: declick (-0.15 > -0.30 by 0.15)
+    # Depth-2 winner: anlmdn (-0.05 > -0.15 by 0.10)
+    # Depth-3: dynaudnorm gain is 0.03, below min_improvement of 0.05 -> stop.
+    assert result.winning_config == "voice_clean+declick+anlmdn"
+    accepted = [s.config_name for s in result.refinement_history if s.accepted]
+    assert accepted == ["voice_clean+declick", "voice_clean+declick+anlmdn"]
+
+
+def test_recursive_respects_max_depth(fake_audio):
+    """Refinement stops at max_depth even if every step improves."""
+    candidates = [PreprocessConfig(name="voice_clean", filters=("highpass=f=80",), description="")]
+    counter = {"v": -0.40}
+
+    def transcribe(config_name, path, language):
+        # Best stacked attempt at each depth improves by 0.15.
+        if config_name == "voice_clean":
+            return _scored(config_name, -0.40)
+        # Heuristic: deeper chains (more "+" tokens) score higher,
+        # plus the declick variant always wins ties.
+        depth = config_name.count("+")
+        base = -0.40 + 0.15 * depth
+        if "declick" in config_name and config_name.endswith("declick"):
+            base += 0.001  # tie-break in declick's favor at depth 1
+        if "anlmdn" in config_name and config_name.endswith("anlmdn"):
+            base += 0.001
+        return _scored(config_name, base)
+
+    result = clean_and_transcribe(
+        fake_audio, candidates=candidates, transcribe_fn=transcribe,
+        recursive=True, max_recursion_depth=1, min_improvement=0.05,
+    )
+    accepted = [s for s in result.refinement_history if s.accepted]
+    assert len(accepted) == 1, "max_depth=1 should accept at most 1 refinement"
+
+
 def test_segmentation_failure_falls_back_to_single_file_mode(monkeypatch, fake_audio):
     """If ffprobe is missing or split_audio raises, treat as a short file."""
 

@@ -29,8 +29,12 @@ from typing import Callable, Dict, List, Optional, Sequence
 from .api_client import TranscriptionResult, WhisperClient
 from .preprocessing import (
     DEFAULT_CANDIDATES,
+    REFINEMENT_FILTERS,
     PreprocessConfig,
+    RefinementFilter,
     cleaned_audio,
+    filter_already_present,
+    stack_filter,
 )
 from .scoring import TranscriptScore, score_transcript
 from .segmentation import Chunk, cleanup_chunks, split_audio
@@ -54,6 +58,7 @@ class OptimizationResult:
     per_chunk: List["ChunkOutcome"] = dataclasses.field(default_factory=list)
     language: Optional[str] = None
     duration: Optional[float] = None
+    refinement_history: List["RefinementStep"] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -62,6 +67,17 @@ class ChunkOutcome:
     winning_config: str
     score: TranscriptScore
     text: str
+
+
+@dataclasses.dataclass
+class RefinementStep:
+    """One round of recursive refinement: which filter was stacked, what it
+    scored, and whether it was accepted (improved over the previous winner).
+    """
+    depth: int
+    config_name: str
+    score: TranscriptScore
+    accepted: bool
 
 
 # Type alias for dependency injection in tests.
@@ -148,6 +164,101 @@ def _config_by_name(name: str, candidates: Sequence[PreprocessConfig]) -> Prepro
     raise KeyError(name)
 
 
+def _recursive_refine(
+    input_path: str,
+    winner_config: PreprocessConfig,
+    winner_outcome: CandidateOutcome,
+    transcribe_fn: TranscribeFn,
+    language: Optional[str],
+    max_depth: int,
+    min_improvement: float,
+    refinements: Sequence[RefinementFilter] = REFINEMENT_FILTERS,
+) -> tuple:
+    """Stack refinement filters on top of `winner_config` and re-score.
+
+    At each depth, every refinement filter not already in the chain is
+    appended (one at a time), the resulting chain is run end-to-end, and
+    the best stacked candidate is compared to the current winner. If it
+    improves the composite score by more than `min_improvement`, it
+    becomes the new current winner and we recurse. Otherwise we stop.
+
+    Returns (final_config, final_outcome, history).
+    """
+    current_config = winner_config
+    current_outcome = winner_outcome
+    history: List[RefinementStep] = []
+
+    for depth in range(1, max_depth + 1):
+        attempts: List[tuple] = []  # (RefinementFilter, stacked_config, outcome)
+        for refinement in refinements:
+            if filter_already_present(current_config, refinement.token):
+                continue
+            stacked = stack_filter(current_config, refinement)
+            try:
+                with cleaned_audio(stacked, input_path) as cleaned_path:
+                    result = transcribe_fn(stacked.name, cleaned_path, language)
+            except Exception as exc:
+                log.warning("refinement %s failed: %s", stacked.name, exc)
+                continue
+            score = score_transcript(result)
+            outcome = CandidateOutcome(stacked.name, score, result)
+            attempts.append((refinement, stacked, outcome))
+            log.info(
+                "refine depth=%d config=%s score=%.3f (current %.3f)",
+                depth,
+                stacked.name,
+                score.composite,
+                current_outcome.score.composite,
+            )
+
+        if not attempts:
+            log.info("recursive refinement: no more refinements to try at depth %d", depth)
+            break
+
+        # Pick the best stacked attempt at this depth.
+        best_refinement, best_config, best_outcome = max(
+            attempts, key=lambda a: a[2].score.composite
+        )
+        improvement = best_outcome.score.composite - current_outcome.score.composite
+
+        for _, stacked_cfg, attempt_outcome in attempts:
+            accepted = (
+                stacked_cfg.name == best_config.name
+                and improvement > min_improvement
+            )
+            history.append(
+                RefinementStep(
+                    depth=depth,
+                    config_name=attempt_outcome.config_name,
+                    score=attempt_outcome.score,
+                    accepted=accepted,
+                )
+            )
+
+        if improvement <= min_improvement:
+            log.info(
+                "recursive refinement stalled at depth %d (best %.3f vs current %.3f, "
+                "improvement=%.3f <= %.3f)",
+                depth,
+                best_outcome.score.composite,
+                current_outcome.score.composite,
+                improvement,
+                min_improvement,
+            )
+            break
+
+        log.info(
+            "recursive refinement: accepting %s at depth %d (improvement %.3f)",
+            best_config.name,
+            depth,
+            improvement,
+        )
+        current_config = best_config
+        current_outcome = best_outcome
+
+    return current_config, current_outcome, history
+
+
 def _stitch_chunks(chunks: List[ChunkOutcome]) -> str:
     return "\n".join(c.text.strip() for c in chunks if c.text.strip())
 
@@ -163,6 +274,9 @@ def clean_and_transcribe(
     segment_overlap_sec: float = 2.0,
     rescue_score_threshold: float = 0.2,
     transcribe_fn: Optional[TranscribeFn] = None,
+    recursive: bool = False,
+    max_recursion_depth: int = 3,
+    min_improvement: float = 0.02,
 ) -> OptimizationResult:
     """Find the best preprocessing config for `input_path` and transcribe it.
 
@@ -180,6 +294,12 @@ def clean_and_transcribe(
     rescue_score_threshold:
         Per-chunk score below this triggers a retry with the runner-up
         config.
+    recursive:
+        After picking the base-search winner, stack refinement filters one
+        at a time and keep whichever stacked chain improves the score by
+        more than `min_improvement`. Stops at `max_recursion_depth` or when
+        improvement stalls. Each accepted stack costs one extra API call
+        per refinement filter tried at that depth (~6).
     """
     if not os.path.exists(input_path):
         raise FileNotFoundError(input_path)
@@ -207,7 +327,13 @@ def clean_and_transcribe(
 
     if not chunks or _short_enough(input_path, segment_threshold_sec, chunks):
         return _single_file_optimize(
-            input_path, candidates, transcribe_fn, language
+            input_path,
+            candidates,
+            transcribe_fn,
+            language,
+            recursive=recursive,
+            max_recursion_depth=max_recursion_depth,
+            min_improvement=min_improvement,
         )
 
     return _multi_chunk_optimize(
@@ -216,6 +342,9 @@ def clean_and_transcribe(
         transcribe_fn=transcribe_fn,
         language=language,
         rescue_score_threshold=rescue_score_threshold,
+        recursive=recursive,
+        max_recursion_depth=max_recursion_depth,
+        min_improvement=min_improvement,
     )
 
 
@@ -231,9 +360,28 @@ def _single_file_optimize(
     candidates: Sequence[PreprocessConfig],
     transcribe_fn: TranscribeFn,
     language: Optional[str],
+    *,
+    recursive: bool = False,
+    max_recursion_depth: int = 3,
+    min_improvement: float = 0.02,
 ) -> OptimizationResult:
     outcomes = _search_configs(input_path, candidates, transcribe_fn, language)
     winner = outcomes[0]
+    refinement_history: List[RefinementStep] = []
+
+    if recursive:
+        winner_cfg = _config_by_name(winner.config_name, candidates)
+        final_cfg, final_outcome, refinement_history = _recursive_refine(
+            input_path,
+            winner_cfg,
+            winner,
+            transcribe_fn,
+            language,
+            max_depth=max_recursion_depth,
+            min_improvement=min_improvement,
+        )
+        winner = final_outcome
+
     return OptimizationResult(
         text=winner.result.text,
         winning_config=winner.config_name,
@@ -241,6 +389,7 @@ def _single_file_optimize(
         per_candidate=outcomes,
         language=winner.result.language,
         duration=winner.result.duration,
+        refinement_history=refinement_history,
     )
 
 
@@ -251,6 +400,9 @@ def _multi_chunk_optimize(
     transcribe_fn: TranscribeFn,
     language: Optional[str],
     rescue_score_threshold: float,
+    recursive: bool = False,
+    max_recursion_depth: int = 3,
+    min_improvement: float = 0.02,
 ) -> OptimizationResult:
     try:
         first = chunks[0]
@@ -263,6 +415,21 @@ def _multi_chunk_optimize(
             if runner_up is not None
             else None
         )
+
+        refinement_history: List[RefinementStep] = []
+        if recursive:
+            # Refine the chain on the first chunk (cheap proxy for "what does
+            # this recording need?"), then apply the refined chain to the
+            # rest of the chunks.
+            winning_cfg, winning_outcome, refinement_history = _recursive_refine(
+                first.path,
+                winning_cfg,
+                winning_outcome,
+                transcribe_fn,
+                language,
+                max_depth=max_recursion_depth,
+                min_improvement=min_improvement,
+            )
 
         per_chunk: List[ChunkOutcome] = [
             ChunkOutcome(
@@ -308,6 +475,7 @@ def _multi_chunk_optimize(
             per_chunk=per_chunk,
             language=winning_outcome.result.language,
             duration=max(c.end for c in chunks),
+            refinement_history=refinement_history,
         )
     finally:
         cleanup_chunks(chunks)

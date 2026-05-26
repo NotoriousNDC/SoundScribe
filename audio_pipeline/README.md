@@ -89,6 +89,38 @@ with its `mean_logprob`, `mean_no_speech_prob`, `max_compression_ratio`,
 and bad-segment count, so you can see *which* signal a chain is improving
 or breaking.
 
+## Recursive optimization
+
+Pass `--recursive` (or `recursive=True`) to keep optimizing after the base
+candidate search. After the winner is chosen, the optimizer:
+
+1. Tries stacking each refinement filter (`declick`, `declip`,
+   `afftdn-track`, `anlmdn`, `dynaudnorm`, `loudnorm`) on top of the
+   current winning chain — skipping any filter token already present so
+   it doesn't double-apply.
+2. Re-scores every stacked variant.
+3. Accepts the best one **only if** its composite score beats the current
+   winner by more than `--min-improvement` (default `0.02`).
+4. If accepted, repeats from (1) on the new chain, up to
+   `--max-recursion-depth` levels (default `3`). Otherwise stops.
+
+Each accepted step adds one round of API calls (~6 per round). Use it for
+recordings where the base search picked a winner that's "good but
+not great" — typically `mean_no_speech > 0.15` or `bad_segment_ratio > 0.1`.
+
+The full attempt-by-attempt history is logged at INFO and is in
+`result.refinement_history` / the `refinement_history` JSON field. Each
+step records the stacked config name, score, and whether it was accepted.
+
+```bash
+python -m audio_pipeline noisy.ogg --recursive --verbose
+# stderr:
+# # recursive refinement history:
+# #  [✓] depth=1 voice_clean+declick                    score=+0.745 logprob=-0.155 no_speech=0.040
+# #  [ ] depth=1 voice_clean+anlmdn                     score=+0.612 ...
+# #  [✓] depth=2 voice_clean+declick+afftdn_track       score=+0.812 logprob=-0.108 no_speech=0.030
+```
+
 ## Scoring
 
 Composite score, higher = better:

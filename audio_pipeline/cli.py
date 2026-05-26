@@ -49,6 +49,31 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Log per-candidate scores to stderr.",
     )
+    parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help=(
+            "After picking the base winner, recursively stack refinement "
+            "filters (declick, declip, afftdn-track, anlmdn, dynaudnorm, "
+            "loudnorm) and keep whichever stack improves the score by more "
+            "than --min-improvement."
+        ),
+    )
+    parser.add_argument(
+        "--max-recursion-depth",
+        type=int,
+        default=3,
+        help="Max recursion depth for --recursive (default: 3).",
+    )
+    parser.add_argument(
+        "--min-improvement",
+        type=float,
+        default=0.02,
+        help=(
+            "Minimum composite-score gain required to accept a refinement "
+            "step (default: 0.02)."
+        ),
+    )
     return parser
 
 
@@ -67,6 +92,9 @@ def main(argv=None) -> int:
         language=args.language,
         segment_threshold_sec=args.segment_threshold,
         segment_length_sec=args.segment_length,
+        recursive=args.recursive,
+        max_recursion_depth=args.max_recursion_depth,
+        min_improvement=args.min_improvement,
     )
 
     if args.json:
@@ -99,6 +127,17 @@ def main(argv=None) -> int:
                 }
                 for c in result.per_chunk
             ],
+            "refinement_history": [
+                {
+                    "depth": step.depth,
+                    "config": step.config_name,
+                    "composite": step.score.composite,
+                    "mean_logprob": step.score.mean_logprob,
+                    "mean_no_speech": step.score.mean_no_speech,
+                    "accepted": step.accepted,
+                }
+                for step in result.refinement_history
+            ],
         }
         json.dump(payload, sys.stdout, indent=2)
         sys.stdout.write("\n")
@@ -122,6 +161,17 @@ def main(argv=None) -> int:
                 f"bad={c.score.bad_segment_count}/{c.score.total_segments}",
                 file=sys.stderr,
             )
+        if result.refinement_history:
+            print("# recursive refinement history:", file=sys.stderr)
+            for step in result.refinement_history:
+                marker = "✓" if step.accepted else " "
+                print(
+                    f"#  [{marker}] depth={step.depth} {step.config_name:<40} "
+                    f"score={step.score.composite:+.3f} "
+                    f"logprob={step.score.mean_logprob:+.3f} "
+                    f"no_speech={step.score.mean_no_speech:.3f}",
+                    file=sys.stderr,
+                )
         sys.stdout.write(result.text + "\n")
     return 0
 
