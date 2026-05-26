@@ -171,41 +171,38 @@ def allowed_file(filename):
 
 @app.route('/transcribe', methods=['POST'])
 def transcribe():
-    
-    
-    try:
-        if 'file' not in request.files:
-            return jsonify({'error': 'No file provided'}), 400
-        
-        file = request.files['file']
-        if file and allowed_file(file.filename):
-            secure_file_name = secure_filename(file.filename)
-            temp_dir = tempfile.gettempdir()
-            file_path = os.path.join(temp_dir, secure_file_name)
-            file.save(file_path)
+    if 'file' not in request.files:
+        return jsonify({'error': 'No file provided'}), 400
 
-            # Retrieve the selected language code using the full language name
-            language_name = request.form.get('language', 'English').lower()
-            language_code = TO_LANGUAGE_CODE.get(language_name, 'en')
-            
-            print(f"Selected language name: {language_name}")
-            print(f"Selected language code: {language_code}")
-            
-            # Perform transcription
-            result = model.transcribe(file_path)
-            
-            os.remove(file_path)  # Clean up the stored file
-            if current_user.is_authenticated:
-                new_transcription = Transcription(content=result['text'], user_id=current_user.id)
-                db.session.add(new_transcription)
-                db.session.commit()
-                
-        else:
-            return jsonify({'error': 'Invalid file type'}), 400
+    file = request.files['file']
+    if not (file and file.filename and allowed_file(file.filename)):
+        return jsonify({'error': 'Invalid file type'}), 400
+
+    secure_file_name = secure_filename(file.filename)
+    temp_dir = tempfile.gettempdir()
+    file_path = os.path.join(temp_dir, secure_file_name)
+    file.save(file_path)
+
+    language_name = request.form.get('language', 'English').lower()
+    language_code = TO_LANGUAGE_CODE.get(language_name, 'en')
+
+    try:
+        result = model.transcribe(file_path, language=language_code)
     except Exception as e:
-        # If any error occurs, print it to the console and return an error response
-        print(f"An error occurred: {str(e)}")
+        app.logger.exception("Transcription failed")
         return jsonify({'error': str(e)}), 500
+    finally:
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
+
+    if current_user.is_authenticated:
+        new_transcription = Transcription(content=result['text'], user_id=current_user.id)
+        db.session.add(new_transcription)
+        db.session.commit()
+
+    return jsonify({'transcript': result['text'], 'language': language_code})
 
 login_manager = LoginManager(app)
 login_manager.login_view = 'login'
